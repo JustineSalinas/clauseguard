@@ -123,6 +123,12 @@ function luminanceOf(hex: string): number {
 
 type OperatorRun = { text: string; fill: string };
 
+/** Comparison form for matching paint-list runs against text-content items.
+ *  See the note above `unclaimed` in extractPdf for why. */
+function norm(s: string): string {
+  return s.normalize("NFKC");
+}
+
 /**
  * The sequence of text runs a page actually paints, with the fill colour in
  * force for each.
@@ -249,7 +255,17 @@ export async function extractPdf(data: Uint8Array): Promise<ExtractionResult> {
     // accumulation, so a fragmented item is only finalized once fully
     // matched -- a genuinely off-page run never starts matching any item at
     // all and still suppresses as before.
-    const unclaimed = items.map((item, index) => ({ item, index, taken: false, matched: "" }));
+    //
+    // Both sides of every comparison go through norm(). The paint list reports
+    // a ligature glyph as its presentation form (U+FB01 "ﬁ", U+FB02 "ﬂ", ...)
+    // while pdfjs normalises the text item to plain "fi"/"fl". Compared raw,
+    // "Conﬁdential" never matched "Confidential", so the run fell through to
+    // the off-page branch below: the line was dropped from the text and
+    // counted as suppressed. Word, LaTeX and most typeset contracts use
+    // ligatures, so this hit ordinary clean documents. NFKC folds the
+    // presentation forms back to their letters; only the comparison is
+    // normalised -- the text we emit is still the item's own string.
+    const unclaimed = items.map((item, index) => ({ item, index, taken: false, matched: "", norm: norm(item.str) }));
 
     // pdfjs's own hasEOL flag misses the gap immediately before a heading
     // and immediately after one -- verified against a real Chromium-rendered
@@ -264,13 +280,14 @@ export async function extractPdf(data: Uint8Array): Promise<ExtractionResult> {
     let lastBaselineY: number | null = null;
 
     for (const run of runs) {
-      const exact = unclaimed.find((c) => !c.taken && c.item.str.trim() === run.text.trim());
+      const runText = norm(run.text);
+      const exact = unclaimed.find((c) => !c.taken && c.norm.trim() === runText.trim());
       const candidate =
         exact ??
         unclaimed.find((c) => {
           if (c.taken) return false;
-          const attempt = c.matched + run.text;
-          return c.item.str.startsWith(attempt) || c.item.str.trim().startsWith(attempt.trim());
+          const attempt = c.matched + runText;
+          return c.norm.startsWith(attempt) || c.norm.trim().startsWith(attempt.trim());
         });
 
       if (!candidate) {
@@ -288,8 +305,8 @@ export async function extractPdf(data: Uint8Array): Promise<ExtractionResult> {
         continue;
       }
 
-      candidate.matched += run.text;
-      const complete = exact !== undefined || candidate.matched.trim() === candidate.item.str.trim();
+      candidate.matched += runText;
+      const complete = exact !== undefined || candidate.matched.trim() === candidate.norm.trim();
       if (!complete) continue; // more fragments of this same item still to come
 
       candidate.taken = true;
@@ -318,7 +335,17 @@ export async function extractPdf(data: Uint8Array): Promise<ExtractionResult> {
       }
 
       const baselineY = transform[5];
-      if (lastBaselineY !== null && Math.abs(baselineY - lastBaselineY) > 0.5 && parts[parts.length - 1] !== "\n") {
+      // lastBaselineY is null for the first visible item on every page, so
+      // `parts.length > 0` there means "earlier pages already contributed
+      // text": the item opens a new line. Without this the first line of page
+      // N+1 was glued onto the last line of page N -- the final item on a page
+      // never carries hasEOL, and y coordinates are not comparable across
+      // pages -- and a clause number at the top of a page ("9. Confidentiality")
+      // was no longer at the start of a line, so segmentClauses() merged that
+      // clause into the previous one.
+      const opensNewLine =
+        lastBaselineY === null ? parts.length > 0 : Math.abs(baselineY - lastBaselineY) > 0.5;
+      if (opensNewLine && parts[parts.length - 1] !== "\n") {
         parts.push("\n");
         cursor += 1;
       }

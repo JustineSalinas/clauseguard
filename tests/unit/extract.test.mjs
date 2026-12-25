@@ -12,7 +12,7 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { makePdf, drawText } from "../fixtures/make-pdf.mjs";
+import { makePdf, makePdfPages, drawText } from "../fixtures/make-pdf.mjs";
 import {
   extractPdf,
   luminanceOf,
@@ -162,6 +162,83 @@ describe("extractPdf — fragmented text runs", () => {
     );
     const lines = result.text.split("\n").map((l) => l.trim()).filter(Boolean);
     assert.ok(lines.some((l) => l === "1. Heading"), `expected a standalone heading line, got: ${JSON.stringify(lines)}`);
+  });
+});
+
+describe("extractPdf — ligatures", () => {
+  // Regression: a PDF that paints "fi"/"fl" as ligature glyphs (Word, LaTeX and
+  // most typeset contracts do) reports the glyph as U+FB01/U+FB02 in the paint
+  // list while pdfjs normalises the text item to "fi"/"fl". The run never
+  // matched its item, so the whole line was dropped from the text and counted
+  // as an off-page token -- headings like "1. Confidential Information"
+  // vanished and clean documents showed suppressed tokens. In the PDF standard
+  // encoding byte 0xAE is the fi ligature and 0xAF is fl.
+  test("a line containing ligature glyphs is extracted, not dropped", async () => {
+    const raw = `0 0 0 rg BT /F1 11 Tf 72 700 Td (1. Con\\256dential Information) Tj ET`;
+    const result = await extractPdf(makePdf([raw]));
+    assert.match(result.text, /1\. Confidential Information/);
+  });
+
+  test("ligature text is not miscounted as off-page", async () => {
+    const raw = `0 0 0 rg BT /F1 11 Tf 72 700 Td (The con\\256dence \\257ow of the of\\256ce) Tj ET`;
+    const result = await extractPdf(makePdf([raw]));
+    assert.equal(result.suppressedTokenCount, 0);
+    assert.match(result.text, /confidence flow of the office/);
+  });
+
+  test("a ligature run split across Tj calls still reassembles", async () => {
+    const raw = `0 0 0 rg BT /F1 11 Tf 72 700 Td (Con) Tj (\\256) Tj (dential) Tj ET`;
+    const result = await extractPdf(makePdf([raw]));
+    assert.match(result.text, /Confidential/);
+    assert.equal(result.suppressedTokenCount, 0);
+  });
+
+  test("hidden text containing ligatures is still suppressed", async () => {
+    const raw = `1 1 1 rg BT /F1 11 Tf 72 700 Td (Con\\256dential payload) Tj ET`;
+    const result = await extractPdf(makePdf([raw]));
+    assert.doesNotMatch(result.text, /payload/);
+    assert.equal(result.suppressedTokenCount, 1);
+  });
+});
+
+describe("extractPdf — page boundaries", () => {
+  // Regression: lastBaselineY was reset for every page and the last item on a
+  // page carries no end-of-line flag, so the first line of page N+1 was glued
+  // onto the last line of page N ("Page 1 of 2the governing law..."). A clause
+  // number at the top of a page was then not at the start of a line and the
+  // clause was merged into the previous one by segmentClauses().
+  test("a clause heading at the top of the next page starts its own line", async () => {
+    const result = await extractPdf(
+      makePdfPages([
+        [
+          drawText({ text: "8. Payment. Fees are due monthly.", x: 72, y: 700 }),
+          drawText({ text: "Page 1 of 2", x: 260, y: 40, size: 8 }),
+        ],
+        [drawText({ text: "9. Confidentiality", x: 72, y: 700 }), drawText({ text: "Each party keeps the other's information secret.", x: 72, y: 680 })],
+      ]),
+    );
+    const lines = result.text.split("\n").map((l) => l.trim()).filter(Boolean);
+    assert.ok(lines.includes("9. Confidentiality"), `expected a standalone line, got: ${JSON.stringify(lines)}`);
+    assert.doesNotMatch(result.text, /Page 1 of 29\./);
+  });
+
+  test("works when the next page starts at the same baseline as the last item of the previous page", async () => {
+    // Same y on both pages: a baseline comparison carried across the page
+    // boundary would see "no change" and add no separator.
+    const result = await extractPdf(
+      makePdfPages([[drawText({ text: "Last line of page one", x: 72, y: 100 })], [drawText({ text: "2. First line of page two", x: 72, y: 100 })]]),
+    );
+    const lines = result.text.split("\n").map((l) => l.trim()).filter(Boolean);
+    assert.deepEqual(lines, ["Last line of page one", "2. First line of page two"]);
+  });
+
+  test("token offsets still index into the text across pages", async () => {
+    const result = await extractPdf(
+      makePdfPages([[drawText({ text: "Page one text", x: 72, y: 700 })], [drawText({ text: "Page two text", x: 72, y: 700 })]]),
+    );
+    for (const t of result.tokens.filter((t) => t.suppressed === null)) {
+      assert.equal(result.text.slice(t.start, t.end), t.text);
+    }
   });
 });
 
